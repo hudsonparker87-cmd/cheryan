@@ -3455,14 +3455,23 @@ async def background_poller(client):
                             
                         # فیلتر هوشمند پیام‌هایی که هم‌اکنون در حال ارسال هستند یا قبلاً ارسال شده‌اند
                         missed_msgs = []
+                        max_mapped_in_raw = 0
                         for msg in raw_missed:
                             f_key = f"{cid_clean}_{msg.id}"
                             if f_key in _IN_FLIGHT_MSGS:
                                 continue
                             existing_maps = await asyncio.to_thread(get_msg_mappings, route_id, cid_clean, msg.id)
                             if existing_maps:
+                                if msg.id > max_mapped_in_raw:
+                                    max_mapped_in_raw = msg.id
                                 continue
                             missed_msgs.append(msg)
+
+                        # اگر پیام‌های جدیدتری قبلاً ارسال و نگاشت شده‌اند، پیام‌های قدیمی‌تر از آن ارسال نشوند و last_id جلو برود
+                        if max_mapped_in_raw > 0:
+                            missed_msgs = [m for m in missed_msgs if m.id > max_mapped_in_raw]
+                            if max_mapped_in_raw > get_last_processed_id(route_id, cid_clean):
+                                set_last_processed_id(route_id, cid_clean, max_mapped_in_raw)
 
                         if missed_msgs:
                             missed_msgs.reverse()
@@ -3822,6 +3831,21 @@ async def main():
     load_all_admins()
     load_all_states() 
     load_all_msg_mappings()
+    # همگام‌سازی خودکار last_id با آخرین پیام ثبت‌شده در جدول نگاشت (فقط در رم، بدون تماس با دیتابیس)
+    with _MSG_MAP_LOCK:
+        max_mapped_by_pair = {}
+        for (m_rid, m_cid, m_mid), d_map in _MSG_MAP_CACHE.items():
+            if d_map:
+                pair = (m_rid, m_cid)
+                if m_mid > max_mapped_by_pair.get(pair, 0):
+                    max_mapped_by_pair[pair] = m_mid
+    synced_from_map = 0
+    for (m_rid, m_cid), max_mid in max_mapped_by_pair.items():
+        if max_mid > get_last_processed_id(m_rid, m_cid):
+            set_last_processed_id(m_rid, m_cid, max_mid)
+            synced_from_map += 1
+    if synced_from_map:
+        print(f"🔄 شناسه آخرین پیام برای {synced_from_map} کانال/مسیر با آخرین پیام ثبت‌شده در نگاشت‌ها همگام شد.", flush=True)
     routes = get_routes()
     
     synced_channels = set()
