@@ -581,13 +581,13 @@ def compress_media(input_path, output_path, target_size_mb, file_type):
         print(f"❌ خطای نامشخص در فشرده‌سازی: {e}", flush=True)
         return False
 
-async def process_with_ai(text, custom_prompt, smart_filter, media_paths=None, ai_enabled=True, ai_hashtags=False, ai_translation=""):
+async def process_with_ai(text, custom_prompt, smart_filter, media_paths=None, ai_enabled=True):
     if not ai_enabled: return text or ""
     # بررسی می‌کنیم که آیا متن یا فایلی وجود دارد یا خیر
     if not text and not media_paths: return ""
     if not GEMINI_API_KEY: return text or ""
     
-    if not custom_prompt and not smart_filter and not ai_hashtags and not ai_translation and not media_paths:
+    if not custom_prompt and not smart_filter and not media_paths:
         return text or ""
 
     try:
@@ -595,20 +595,12 @@ async def process_with_ai(text, custom_prompt, smart_filter, media_paths=None, a
         
         if smart_filter:
             sys_msg += f"مرحله اول (فیلتر هوشمند): به دقت بررسی کن آیا محتوای کاربر با این شرط/قانون مغایرت دارد: ({smart_filter})\n"
-            sys_msg += "⚠️ اگر محتوا کاملاً مغایرت داشت یا غیرمجاز بود، فقط و فقط کلمه 'FILTERED' را برگردان و هیچ تغییر دیگری (حتی هشتگ) اعمال نکن.\n"
+            sys_msg += "⚠️ اگر محتوا کاملاً مغایرت داشت یا غیرمجاز بود، فقط و فقط کلمه 'FILTERED' را برگردان و هیچ توضیح یا متن دیگری اضافه نکن.\n"
             
-        step_two = []
         if custom_prompt:
-            step_two.append(f"این دستور/فرمان را روی محتوا اجرا کن: {custom_prompt}")
-        if ai_translation:
-            step_two.append(f"متن نهایی را با لحنی روان به زبان '{ai_translation}' ترجمه کن.")
-        if ai_hashtags:
-            step_two.append("در انتهای متن، ۳ الی ۵ هشتگ کاملاً مرتبط با موضوع استخراج و اضافه کن.")
-            
-        if step_two:
-            sys_msg += f"مرحله دوم: اگر محتوا کاملاً مجاز بود، تغییرات زیر را به ترتیب روی آن اعمال کن:\n- " + "\n- ".join(step_two) + "\n"
+            sys_msg += f"مرحله دوم: اگر محتوا کاملاً مجاز بود، این دستور/فرمان را روی آن اجرا کن:\n- {custom_prompt}\n"
         else:
-            sys_msg += f"مرحله دوم: اگر محتوا کاملاً مجاز بود، دقیقاً همان محتوای اصلی را عینا تکرار کن.\n"
+            sys_msg += "مرحله دوم: اگر محتوا کاملاً مجاز بود، دقیقاً همان محتوای اصلی را عینا تکرار کن.\n"
 
         user_text = text or 'محتوای متنی وجود ندارد (فایل‌ها پیوست شده‌اند).'
         parts = [{"text": user_text}]
@@ -637,21 +629,29 @@ async def process_with_ai(text, custom_prompt, smart_filter, media_paths=None, a
                             print(f"⚠️ خطا در پردازش فایل آلبوم: {e}", flush=True)
 
         models = [
-            "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", 
-            "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-3-flash-preview", 
-            "gemini-3.1-pro-preview", "gemini-2.5-pro"
+            ("gemini-3.6-flash", "minimal"),
+            ("gemini-3.5-flash-lite", "minimal"),
+            ("gemini-3.8-flash", "low"),
+            ("gemini-4-hydrogen", "low"),
+            ("gemini-3.1-flash-lite", "minimal"),
+            ("gemini-4-argon", "low"),
+            ("gemini-3-flash-preview", "minimal"),
+            ("gemini-2.5-flash-lite", None),
         ]
-        
-        payload = {
-            "system_instruction": {"parts": [{"text": sys_msg}]},
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"maxOutputTokens": 8192}
-        }
 
         async with aiohttp.ClientSession() as session:
-            for m in models:
+            for m, t_level in models:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
+                use_thinking_cfg = t_level is not None
                 for attempt in range(3):
+                    gen_cfg = {"maxOutputTokens": 8192}
+                    if use_thinking_cfg and t_level:
+                        gen_cfg["thinkingConfig"] = {"thinkingLevel": t_level}
+                    payload = {
+                        "system_instruction": {"parts": [{"text": sys_msg}]},
+                        "contents": [{"role": "user", "parts": parts}],
+                        "generationConfig": gen_cfg
+                    }
                     try:
                         async with session.post(url, json=payload, timeout=60) as res:
                             if res.status == 200:
@@ -693,6 +693,10 @@ async def process_with_ai(text, custom_prompt, smart_filter, media_paths=None, a
 
                                 return result_text
                                 
+                            elif res.status == 400 and use_thinking_cfg:
+                                # در صورت عدم پذیرش thinkingConfig روی این مدل، بدون آن مجدداً تلاش می‌شود
+                                use_thinking_cfg = False
+                                continue
                             elif res.status == 429:
                                 wait_time = (attempt + 1) * 5 
                                 print(f"⏳ لیمیت گوگل (429) روی {m}. تلاش {attempt+1}/3... مکث {wait_time} ثانیه", flush=True)
@@ -1751,7 +1755,7 @@ def get_main_keyboard():
 def get_cancel_keyboard():
     return [[Button.inline("❌ لغو", b"cancel_action")]]
 
-def get_ai_keyboard(route_id, ai_enabled, use_ai_media, ai_hashtags):
+def get_ai_keyboard(route_id, ai_enabled, use_ai_media):
     kb = []
     ai_status = "فعال 🟢" if ai_enabled else "غیرفعال 🔴"
     
@@ -1759,13 +1763,10 @@ def get_ai_keyboard(route_id, ai_enabled, use_ai_media, ai_hashtags):
     
     if ai_enabled:
         media_st = "روشن 🟢" if use_ai_media else "خاموش 🔴"
-        hash_st = "روشن 🟢" if ai_hashtags else "خاموش 🔴"
         
         kb.append([Button.inline("🤖 دستور اختصاصی (Prompt)", f"edit_{route_id}_prompt".encode('utf-8'))])
         kb.append([Button.inline("🚫 فیلتر هوشمند (کلمات/مفاهیم)", f"edit_{route_id}_blacklist".encode('utf-8'))])
         kb.append([Button.inline(f"👁 تحلیل تصویر/فایل: {media_st}", f"ai_media_{route_id}".encode('utf-8'))])
-        kb.append([Button.inline(f"#️⃣ هشتگ‌ساز خودکار: {hash_st}", f"ai_hashtag_{route_id}".encode('utf-8'))])
-        kb.append([Button.inline("🌐 زبان ترجمه", f"edit_{route_id}_aitrans".encode('utf-8'))])
         
     kb.append([Button.inline("🔙 بازگشت به منوی مسیر", f"select_edit_{route_id}".encode('utf-8'))])
     return kb
@@ -1949,8 +1950,7 @@ async def admin_handler(event):
         column_map = {"name": "name", "src": "src_channels", "bale": "bale_channels", "rubika": "rubika_channels", 
                       "eitaa": "eitaa_channels",
                       "prompt": "custom_prompt", "blacklist": "blacklist", 
-                      "balemax": "bale_max_size", "rubikamax": "rubika_max_size", "eitaamax": "eitaa_max_size",
-                      "aitrans": "ai_translation"}
+                      "balemax": "bale_max_size", "rubikamax": "rubika_max_size", "eitaamax": "eitaa_max_size"}
         
         if field in column_map:
             val = text
@@ -1959,7 +1959,7 @@ async def admin_handler(event):
                     await message.reply("❌ لطفاً یک عدد صحیح مثبت (به مگابایت) وارد کنید:", buttons=get_cancel_keyboard())
                     return
                 val = int(text)
-            elif field in ["aitrans", "eitaa"]:
+            elif field == "eitaa":
                 if text.strip() in ["خاموش", "حذف", "لغو", "هیچکدام"]:
                     val = ""
 
@@ -1968,9 +1968,9 @@ async def admin_handler(event):
             
             target_route = next((r for r in get_routes() if str(r[0]) == str(route_id)), None)
             if target_route:
-                if field in ["prompt", "blacklist", "aitrans"]:
-                    use_ai_media, ai_enabled, ai_hashtags = target_route[7], target_route[10], target_route[11]
-                    await message.reply("✅ تنظیمات هوش مصنوعی ذخیره شد.", buttons=get_ai_keyboard(route_id, ai_enabled, use_ai_media, ai_hashtags))
+                if field in ["prompt", "blacklist"]:
+                    use_ai_media, ai_enabled = target_route[7], target_route[10]
+                    await message.reply("✅ تنظیمات هوش مصنوعی ذخیره شد.", buttons=get_ai_keyboard(route_id, ai_enabled, use_ai_media))
                 else:
                     allow_no_caption = target_route[15] if len(target_route) > 15 else True
                     eitaa_en = target_route[18] if len(target_route) > 18 else True
@@ -2085,7 +2085,7 @@ async def callback_handler(event):
         "بازگشت به تنظیمات مسیر", "تغییر نام", "مبدا", "مقصد بله", "مقصد روبیکا", "مقصد ایتا",
         "حجم بله", "حجم روبیکا", "حجم ایتا", "ارسال بله", "ارسال روبیکا", "ارسال ایتا", "تاخیر بله", "تاخیر روبیکا", "تاخیر ایتا", "بدون کپشن",
         "دستور اختصاصی", "فیلتر هوشمند", "تحلیل تصویر",
-        "هشتگ", "زبان ترجمه", "مطمئنم", "انصراف", "منتقل کن", "نادیده بگیر"
+        "مطمئنم", "انصراف", "منتقل کن", "نادیده بگیر"
     ]):
         if "سوییچ اصلی" in norm_data:
             data = f"ai_toggle_{cur_rid}"
@@ -2133,10 +2133,6 @@ async def callback_handler(event):
             data = f"edit_{cur_rid}_blacklist"
         elif "تحلیل تصویر" in norm_data:
             data = f"ai_media_{cur_rid}"
-        elif "هشتگ" in norm_data:
-            data = f"ai_hashtag_{cur_rid}"
-        elif "زبان ترجمه" in norm_data:
-            data = f"edit_{cur_rid}_aitrans"
         elif "مطمئنم" in norm_data:
             data = f"confirm_del_{cur_rid}"
         elif "منتقل کن" in norm_data:
@@ -2364,16 +2360,15 @@ async def callback_handler(event):
         route_id = data.replace("ai_menu_", "")
         target_route = next((r for r in get_routes() if str(r[0]) == str(route_id)), None)
         if target_route:
-            r_prompt, blacklist, use_ai_media, ai_enabled, ai_hashtags, ai_translation = target_route[5], target_route[6], target_route[7], target_route[10], target_route[11], target_route[12]
+            r_prompt, blacklist, use_ai_media, ai_enabled = target_route[5], target_route[6], target_route[7], target_route[10]
             
             msg = f"🤖 **تنظیمات پیشرفته هوش مصنوعی (AI)**\n\n"
             msg += f"دستور اختصاصی: {r_prompt or 'ندارد'}\n"
             msg += f"فیلتر هوشمند: {blacklist or 'ندارد'}\n"
-            msg += f"زبان ترجمه: {ai_translation or 'غیرفعال'}\n"
             
-            await event.edit(msg, buttons=get_ai_keyboard(route_id, ai_enabled, use_ai_media, ai_hashtags))
+            await event.edit(msg, buttons=get_ai_keyboard(route_id, ai_enabled, use_ai_media))
             
-    elif data.startswith("ai_toggle_") or data.startswith("ai_media_") or data.startswith("ai_hashtag_"):
+    elif data.startswith("ai_toggle_") or data.startswith("ai_media_"):
         parts = data.split("_")
         action = parts[1]
         route_id = parts[2]
@@ -2384,18 +2379,15 @@ async def callback_handler(event):
                 update_route_field(route_id, "ai_enabled", not target_route[10])
             elif action == "media":
                 update_route_field(route_id, "use_ai_media", not target_route[7])
-            elif action == "hashtag":
-                update_route_field(route_id, "ai_add_hashtags", not target_route[11])
                 
             target_route = next((r for r in get_routes() if str(r[0]) == route_id), None)
-            r_prompt, blacklist, use_ai_media, ai_enabled, ai_hashtags, ai_translation = target_route[5], target_route[6], target_route[7], target_route[10], target_route[11], target_route[12]
+            r_prompt, blacklist, use_ai_media, ai_enabled = target_route[5], target_route[6], target_route[7], target_route[10]
             
             msg = f"🤖 **تنظیمات پیشرفته هوش مصنوعی (AI)**\n\n"
             msg += f"دستور اختصاصی: {r_prompt or 'ندارد'}\n"
             msg += f"فیلتر هوشمند: {blacklist or 'ندارد'}\n"
-            msg += f"زبان ترجمه: {ai_translation or 'غیرفعال'}\n"
             
-            await event.edit(msg, buttons=get_ai_keyboard(route_id, ai_enabled, use_ai_media, ai_hashtags))
+            await event.edit(msg, buttons=get_ai_keyboard(route_id, ai_enabled, use_ai_media))
             
     elif data.startswith("fetch_menu_"):
         route_id = data.replace("fetch_menu_", "")
@@ -2424,14 +2416,9 @@ async def callback_handler(event):
         names = {"name": "نام مسیر", "src": "کانال‌های مبدا", "bale": "کانال‌های بله", "rubika": "کانال‌های روبیکا", 
                  "eitaa": "کانال‌های ایتا",
                  "prompt": "دستور هوش مصنوعی", "blacklist": "فیلتر هوشمند", 
-                 "balemax": "حداکثر حجم بله", "rubikamax": "حداکثر حجم روبیکا", "eitaamax": "حداکثر حجم ایتا",
-                 "aitrans": "زبان مقصد برای ترجمه"}
+                 "balemax": "حداکثر حجم بله", "rubikamax": "حداکثر حجم روبیکا", "eitaamax": "حداکثر حجم ایتا"}
                  
-        extra_desc = ""
-        if field == "aitrans":
-            extra_desc = "\n(مثلاً تایپ کنید `فارسی` یا `English`. برای خاموش کردن قابلیت، کلمه `خاموش` را بفرستید)"
-                 
-        await event.edit(f"✏️ مقدار جدید برای **{names.get(field, field)}** را بفرستید:{extra_desc}", buttons=get_cancel_keyboard())
+        await event.edit(f"✏️ مقدار جدید برای **{names.get(field, field)}** را بفرستید:", buttons=get_cancel_keyboard())
 
     elif data.startswith("del_route_"):
         route_id = data.replace("del_route_", "")
@@ -2538,10 +2525,11 @@ async def handle_edited_message(message, chat_username, active_routes):
                 if new_text and ai_enabled:
                     processed_caption = await process_with_ai(
                         new_text, r_prompt, smart_filter, media_paths=None,
-                        ai_enabled=ai_enabled, ai_hashtags=ai_hashtags, ai_translation=ai_translation
+                        ai_enabled=ai_enabled
                     )
                     if processed_caption == "__API_ERROR__":
-                        processed_caption = new_text
+                        processed_caption = item.get("caption", "")
+                        await notify_admin_all_platforms(f"⚠️ **خطای هوش مصنوعی هنگام ویرایش پیام در صف تاخیر**\n\nمسیر: {r_name}\nکانال مبدا: {chat_username}\nلینک: {msg_link}\nمتن قبلی در صف حفظ شد تا متن خام جایگزین نشود.")
                     elif processed_caption.strip().upper() == "FILTERED":
                         print(f"🚫 متن ویرایش‌شده در صف تاخیر مسیر '{r_name}' مسدود شد.", flush=True)
                         p_dir = item.get("pending_dir")
@@ -2600,10 +2588,12 @@ async def handle_edited_message(message, chat_username, active_routes):
             if new_text and ai_enabled:
                 processed_text = await process_with_ai(
                     new_text, r_prompt, smart_filter, media_paths=None,
-                    ai_enabled=ai_enabled, ai_hashtags=ai_hashtags, ai_translation=ai_translation
+                    ai_enabled=ai_enabled
                 )
                 if processed_text == "__API_ERROR__":
-                    processed_text = new_text
+                    print(f"⚠️ خطای جمینی در ویرایش پیام {msg_id} برای مسیر '{r_name}': ویرایش لغو شد تا متن خام جایگزین نشود.", flush=True)
+                    await notify_admin_all_platforms(f"⚠️ **خطای هوش مصنوعی در ویرایش پیام**\n\nمسیر: {r_name}\nکانال مبدا: {chat_username}\nلینک: {msg_link}\nویرایش انجام نشد تا متن ترجمه‌شده قبلی با متن خام جایگزین نشود.")
+                    continue
                 elif processed_text.strip().upper() == "FILTERED":
                     print(f"🚫 متن ویرایش‌شده در مسیر '{r_name}' مسدود شد.", flush=True)
                     continue
@@ -3132,9 +3122,11 @@ async def process_single_or_group(messages, chat_username, chat_id, active_route
                                 smallest_path = min(valid_paths, key=os.path.getsize)
                                 smallest_size = os.path.getsize(smallest_path) / (1024 * 1024)
                                 
-                                if smallest_size > 19.0 and (f_type in ['video', 'audio', 'voice']):
+                                if smallest_size > 19.5 and (f_type in ['video', 'audio', 'voice']):
                                     current_ai_path = smallest_path
-                                    for attempt, target_mb in enumerate([18.0, 14.0], start=1):
+                                    for attempt, target_mb in enumerate([18.0, 14.0, 10.0, 7.0], start=1):
+                                        if (os.path.getsize(current_ai_path) / (1024 * 1024)) <= 19.5:
+                                            break
                                         name_ext = os.path.splitext(f_name)[1].lower()
                                         if f_type == 'video' and name_ext not in ['.mp4', '.mkv', '.mov', '.webm']: name_ext = '.mp4'
                                         elif f_type in ['audio', 'voice'] and not name_ext: name_ext = '.ogg' if f_type == 'voice' else '.mp3'
@@ -3154,11 +3146,12 @@ async def process_single_or_group(messages, chat_username, chat_id, active_route
                         print(f"⏳ تحلیل محتوا برای مسیر '{r_name}'...", flush=True)
                         translated_caption = await process_with_ai(
                             caption_text, r_prompt, smart_filter, ai_media_paths,
-                            ai_enabled, ai_hashtags, ai_translation
+                            ai_enabled
                         )
                         
                         if translated_caption == "__API_ERROR__":
                             print(f"⚠️ خطای جمینی: پردازش مسیر '{r_name}' لغو شد تا در دور بعدی مجددا تلاش شود.", flush=True)
+                            await notify_admin_all_platforms(f"⚠️ **خطای ارتباط با هوش مصنوعی (Gemini)**\n\nمسیر: {r_name}\nکانال مبدا: {chat_username}\nلینک: {msg_link}\nارسال این پست به تعویق افتاد تا در دور بعدی رادار مجدداً تلاش شود.")
                             continue
                         
                         if translated_caption.strip().upper() == "FILTERED":
