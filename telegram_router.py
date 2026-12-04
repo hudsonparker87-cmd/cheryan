@@ -58,6 +58,23 @@ def _bale_eitaa_get(url, **kwargs):
     kwargs.pop("proxies", None)
     return requests.get(url, proxies=DIRECT_PROXY, **kwargs)
 
+def calc_upload_timeout(file_paths_or_bytes, min_seconds=60):
+    """محاسبه هوشمند تایم‌اوت آپلود: ۱ دقیقه (۶۰ ثانیه) به ازای هر ۱ مگابایت (حداقل ۱ دقیقه)"""
+    total_bytes = 0
+    if isinstance(file_paths_or_bytes, (int, float)):
+        total_bytes = max(0, file_paths_or_bytes)
+    elif isinstance(file_paths_or_bytes, str):
+        if os.path.exists(file_paths_or_bytes):
+            total_bytes = os.path.getsize(file_paths_or_bytes)
+    elif isinstance(file_paths_or_bytes, (list, tuple)):
+        for item in file_paths_or_bytes:
+            p = item['path'] if isinstance(item, dict) and 'path' in item else item
+            if isinstance(p, str) and os.path.exists(p):
+                total_bytes += os.path.getsize(p)
+    size_mb = total_bytes / (1024 * 1024)
+    whole_mb = int(size_mb) + (1 if size_mb > int(size_mb) else 0)
+    return max(min_seconds, whole_mb * 60)
+
 # ==========================================
 # سیستم جامع مدیریت Cache در رم (صفر کردن درگیری دیتابیس در طول اجرا)
 # ==========================================
@@ -859,7 +876,7 @@ def send_single_media_to_bale(caption, channel_id, file_path, file_name, media_t
             # فایل درون حلقه باز می‌شود تا در صورت خطا، مجدداً از ابتدا خوانده شود
             with open(file_path, 'rb') as f:
                 files = {file_key: (file_name, f, mime_type)}
-                res = _bale_eitaa_post(url, data={'chat_id': channel_id, 'caption': caption}, files=files, proxies=DIRECT_PROXY, timeout=600)
+                res = _bale_eitaa_post(url, data={'chat_id': channel_id, 'caption': caption}, files=files, proxies=DIRECT_PROXY, timeout=calc_upload_timeout(file_path))
                 
                 if res.status_code == 200:
                     print(f"✅ تک‌فایل با موفقیت به بله ({channel_id}) ارسال شد.", flush=True)
@@ -914,7 +931,7 @@ def send_album_to_bale(caption, channel_id, files_list):
                 # برگرداندن نشانگرِ خواندن تمام فایل‌ها به نقطه صفر پیش از هر تلاش
                 for f in opened_files: f.seek(0)
                 
-                res = _bale_eitaa_post(f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMediaGroup", data={"chat_id": channel_id, "media": json.dumps(media_json)}, files=files_dict, proxies=DIRECT_PROXY, timeout=600)
+                res = _bale_eitaa_post(f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMediaGroup", data={"chat_id": channel_id, "media": json.dumps(media_json)}, files=files_dict, proxies=DIRECT_PROXY, timeout=calc_upload_timeout(files_list))
                 
                 if res.status_code == 200:
                     print(f"✅ آلبوم با موفقیت به بله ({channel_id}) ارسال شد.", flush=True)
@@ -1382,7 +1399,7 @@ def process_eitaa_media(caption, channel_id, file_path, file_name, media_type='p
                     'caption': caption,
                     'title': orig_title or upload_name
                 }
-                res = _bale_eitaa_post(url, files=files, data=data, timeout=600)
+                res = _bale_eitaa_post(url, files=files, data=data, timeout=calc_upload_timeout(file_path))
 
             if res.status_code == 200:
                 resp_json = res.json()
@@ -1604,7 +1621,7 @@ def process_rubika_media(caption, channel_id, file_path, file_name, media_type='
                             files={'file': (file_name, f_up, mime_type)},
                             headers=upload_headers,
                             proxies=DIRECT_PROXY,
-                            timeout=600
+                            timeout=calc_upload_timeout(file_bytes_size)
                         )
                 except Exception as upload_err:
                     last_err = f"خطای شبکه در آپلود: {upload_err}"
@@ -1893,9 +1910,12 @@ async def admin_handler(event):
     elif state == "WAITING_RUBIKA":
         admin_states[chat_id]["rubika"] = text
         admin_states[chat_id]["step"] = "WAITING_EITAA"
-        await message.reply("✅ مرحله ۵:\nآیدی کانال‌های **مقصد در ایتا** را بفرستید (یا 'خاموش' بفرستید):", buttons=get_cancel_keyboard())
+        await message.reply("✅ مرحله ۵:\nآیدی کانال‌های عمومی یا **شناسه عددی** کانال/گروه خصوصی **مقصد در ایتا** را از بخش «کانال‌ها» در پنل `eitaayar.ir` بفرستید (یا 'خاموش' بفرستید):", buttons=get_cancel_keyboard())
         
     elif state == "WAITING_EITAA":
+        if "joinchat" in text.lower():
+            await message.reply("❌ API ایتایار لینک دعوت (`joinchat`) را پشتیبانی نمی‌کند.\nلطفاً **نام کاربری کانال عمومی** (بدون @) یا **شناسه عددی** کانال/گروه خصوصی را از بخش «کانال‌ها» در پنل `eitaayar.ir` وارد کنید:", buttons=get_cancel_keyboard())
+            return
         admin_states[chat_id]["eitaa"] = text
         admin_states[chat_id]["step"] = "WAITING_PROMPT"
         await message.reply("✅ مرحله ۶ (آخر):\nآیا این مسیر دستور خاصی برای هوش مصنوعی دارد؟ (در غیر اینصورت لغو را بزنید یا رد کنید)", buttons=get_cancel_keyboard())
@@ -1960,6 +1980,9 @@ async def admin_handler(event):
                     return
                 val = int(text)
             elif field == "eitaa":
+                if "joinchat" in text.lower():
+                    await message.reply("❌ API ایتایار لینک دعوت (`joinchat`) را پشتیبانی نمی‌کند.\nلطفاً **نام کاربری کانال عمومی** (بدون @) یا **شناسه عددی** کانال/گروه خصوصی را از بخش «کانال‌ها» در پنل `eitaayar.ir` وارد کنید:", buttons=get_cancel_keyboard())
+                    return
                 if text.strip() in ["خاموش", "حذف", "لغو", "هیچکدام"]:
                     val = ""
 
@@ -2418,7 +2441,10 @@ async def callback_handler(event):
                  "prompt": "دستور هوش مصنوعی", "blacklist": "فیلتر هوشمند", 
                  "balemax": "حداکثر حجم بله", "rubikamax": "حداکثر حجم روبیکا", "eitaamax": "حداکثر حجم ایتا"}
                  
-        await event.edit(f"✏️ مقدار جدید برای **{names.get(field, field)}** را بفرستید:", buttons=get_cancel_keyboard())
+        extra_desc = ""
+        if field == "eitaa":
+            extra_desc = "\n(نام کاربری کانال عمومی بدون @ یا **شناسه عددی** کانال/گروه خصوصی از بخش «کانال‌ها» در پنل `eitaayar.ir` — لینک `joinchat` پشتیبانی نمی‌شود؛ برای حذف، کلمه `خاموش` را بفرستید)"
+        await event.edit(f"✏️ مقدار جدید برای **{names.get(field, field)}** را بفرستید:{extra_desc}", buttons=get_cancel_keyboard())
 
     elif data.startswith("del_route_"):
         route_id = data.replace("del_route_", "")
