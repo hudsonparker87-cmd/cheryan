@@ -6,6 +6,7 @@ import atexit
 import requests
 import base64
 import json
+import re
 import threading
 import psycopg2
 from psycopg2.pool import ThreadedConnectionPool
@@ -246,14 +247,6 @@ def flush_all_to_db():
 def _dispatch_next_run():
     # Self-dispatch disabled: runs are started externally on a fixed schedule.
     return
-    try:
-        from datetime import datetime, timezone, timedelta
-        _tn = datetime.now(timezone(timedelta(hours=3, minutes=30)))
-        if _tn.hour >= 18 or _tn.hour < 6:
-            print("Night window (06:00-24:00 Tehran work hours); next run not dispatched.", flush=True)
-            return
-    except Exception:
-        pass
     token = os.environ.get("GITHUB_TOKEN")
     repo = os.environ.get("GITHUB_REPOSITORY")
     run_id = os.environ.get("GITHUB_RUN_ID")
@@ -412,7 +405,7 @@ def init_user_db(chat_id):
             "tokens": 0, 
             "requests": 0, 
             "warnings": 0, "bans": 0, "ban_until": 0, "last_msg_time": 0,
-            "phone": "", "admin_msg_count": 0, "selected_model": "پیش‌فرض",
+            "phone": "", "phone_verified": False, "admin_msg_count": 0, "selected_model": "پیش‌فرض",
             "return_as_word": False
         }
         save_user_db(chat_id)
@@ -420,6 +413,9 @@ def init_user_db(chat_id):
         changed = False
         if "phone" not in users_db[chat_id_str]: 
             users_db[chat_id_str]["phone"] = ""
+            changed = True
+        if "phone_verified" not in users_db[chat_id_str]:
+            users_db[chat_id_str]["phone_verified"] = False
             changed = True
         if "admin_msg_count" not in users_db[chat_id_str]: 
             users_db[chat_id_str]["admin_msg_count"] = 0
@@ -469,6 +465,44 @@ def get_user_plan(chat_id):
         return "trial"
     
     return "standard" 
+
+def normalize_bale_phone(phone_raw):
+    raw = str(phone_raw or "").strip()
+    cleaned = re.sub(r"[^\d+]", "", raw)
+    return cleaned
+
+def is_phone_verified(chat_id):
+    if chat_id == SUPER_ADMIN_ID:
+        return True
+    chat_id_str = str(chat_id)
+    init_user_db(chat_id)
+    user = users_db.get(chat_id_str, {})
+    return bool(user.get("phone_verified", False) and str(user.get("phone", "")).strip())
+
+def needs_paid_phone_verification(chat_id):
+    """فقط خریداران پلن پولی (فعلی و جدید) نیازمند تایید شماره واقعی هستند؛ VIP و تست رایگان معاف‌اند."""
+    if chat_id == SUPER_ADMIN_ID:
+        return False
+    chat_id_str = str(chat_id)
+    init_user_db(chat_id)
+    user = users_db.get(chat_id_str, {})
+    if user.get("is_vip", False):
+        return False
+    if user.get("premium_until", 0) > time.time():
+        return not is_phone_verified(chat_id)
+    return False
+
+def get_share_phone_keyboard(allow_cancel=True):
+    rows = [
+        [{"text": "📱 اشتراک‌گذاری شماره موبایل واقعی", "request_contact": True}]
+    ]
+    if allow_cancel:
+        rows.append([{"text": "🔙 بازگشت به منوی اصلی"}])
+    return json.dumps({
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": True
+    })
 
 def get_plan_persian_name(plan):
     names = {
@@ -636,7 +670,9 @@ def get_user_keyboard(chat_id):
     used_trial = user_data.get("trial_start", 0) > 0
     
     row1 = []
-    if has_access:
+    if needs_paid_phone_verification(chat_id):
+        row1.append({"text": "📱 اشتراک‌گذاری شماره موبایل واقعی", "request_contact": True})
+    elif has_access:
         row1.append({"text": "💬 گفتگوی جدید"})
     elif not used_trial:
         row1.append({"text": "⏳ فعال‌سازی تست ۱ ساعته"})
@@ -915,7 +951,15 @@ def process_user_update(update):
     try:
         if "pre_checkout_query" in update:
             pq = update["pre_checkout_query"]
-            answer_pre_checkout_query(pq["id"], ok=True)
+            pq_uid = (pq.get("from") or {}).get("id")
+            if pq_uid and not is_phone_verified(pq_uid):
+                answer_pre_checkout_query(
+                    pq["id"],
+                    ok=False,
+                    error_message="لطفاً ابتدا شماره موبایل واقعی خود را از طریق دکمه اشتراک‌گذاری شماره در ربات تایید کنید."
+                )
+            else:
+                answer_pre_checkout_query(pq["id"], ok=True)
             return
 
         msg = update.get("message", {})
@@ -1200,7 +1244,22 @@ def process_user_update(update):
                     if not sales_open:
                         send_msg(c_chat_id, "❌ متاسفانه در حال حاضر فروش موقتاً بسته شده است.")
                     elif users_db[c_str].get("premium_until", 0) > time.time():
-                        send_msg(c_chat_id, "🌟 شما در حال حاضر دارای اشتراک فعال هستید.")
+                        if needs_paid_phone_verification(c_chat_id):
+                            user_states[c_chat_id] = {"action": "verify_phone_for_paid_ai"}
+                            send_msg(
+                                c_chat_id,
+                                "🌟 شما دارای اشتراک فعال هستید، اما برای استفاده از هوش مصنوعی لازم است ابتدا شماره موبایل واقعی خود (عضو بله) را از طریق دکمه زیر به اشتراک بگذارید:",
+                                get_share_phone_keyboard(allow_cancel=True)
+                            )
+                        else:
+                            send_msg(c_chat_id, "🌟 شما در حال حاضر دارای اشتراک فعال هستید.")
+                    elif not is_phone_verified(c_chat_id):
+                        user_states[c_chat_id] = {"action": "verify_phone_for_buy"}
+                        send_msg(
+                            c_chat_id,
+                            "📱 برای خرید اشتراک یک‌ساله، لازم است ابتدا شماره موبایل واقعی خود (شماره‌ای که با آن در پیام‌رسان بله عضو هستید) را از طریق دکمه زیر به اشتراک بگذارید.\n\n⚠️ وارد کردن دستی شماره مجاز نیست. بلافاصله پس از تایید شماره، فاکتور پرداخت برای شما ارسال می‌شود.",
+                            get_share_phone_keyboard(allow_cancel=True)
+                        )
                     else:
                         send_invoice(c_chat_id)
                         txt_price = format_price(bot_config['sub_price_rial'])
@@ -1365,7 +1424,7 @@ def process_user_update(update):
                             if get_user_plan(uid) == target_plan:
                                 count += 1
                                 report += (f"👤 **کاربر {uid}:**\n"
-                                f"📞 موبایل: {u_data.get('phone', 'ثبت نشده')}\n"
+                                f"📞 موبایل: {u_data.get('phone') or 'ثبت نشده'} ({'✅ تاییدشده' if u_data.get('phone_verified') else '⚠️ تاییدنشده'})\n"
                                 f"💬 پیام پشتیبانی: {u_data.get('admin_msg_count', 0)}\n"
                                 f"🪙 توکن: {u_data.get('tokens', 0):,} | 🔄 درخواست‌ها: {u_data.get('requests', 0):,}\n"
                                 f"⚠️ اخطار: {u_data.get('warnings', 0)} | بن: {u_data.get('bans', 0)}\n"
@@ -1400,7 +1459,7 @@ def process_user_update(update):
                             vip_status = "✅ فعال" if u_data.get("is_vip", False) else "❌ غیرفعال"
 
                             msg_text = (f"👤 **مدیریت کاربر:** `{target_id}`\n"
-                            f"📞 موبایل: {u_data.get('phone', 'ثبت نشده')}\n"
+                            f"📞 موبایل: {u_data.get('phone') or 'ثبت نشده'} ({'✅ تاییدشده' if u_data.get('phone_verified') else '⚠️ تاییدنشده'})\n"
                             f"💎 اشتراک ویژه (خریدار): {prem_status}\n"
                             f"🌟 دسترسی ویژه (VIP): {vip_status}\n"
                             f"💬 پیام پشتیبانی: {u_data.get('admin_msg_count', 0)}\n"
@@ -1484,6 +1543,69 @@ def process_user_update(update):
         if not c_chat_id: 
             return
         
+        if "contact" in msg:
+            contact = msg.get("contact") or {}
+            sender_id = (msg.get("from") or {}).get("id") or c_chat_id
+            contact_uid = contact.get("user_id")
+            is_forwarded = any(k in msg for k in ("forward_from", "forward_from_chat", "forward_date", "forward_origin"))
+            clean_phone = normalize_bale_phone(contact.get("phone_number"))
+
+            if is_forwarded or not clean_phone or contact_uid is None or str(contact_uid) != str(sender_id):
+                send_msg(
+                    c_chat_id,
+                    "❌ شماره ارسال‌شده معتبر نیست یا متعلق به اکانت فعلی شما در بله نیست.\nلطفاً مخاطب دیگران را فوروارد نکنید و فقط روی دکمه «📱 اشتراک‌گذاری شماره موبایل واقعی» در پایین صفحه بزنید.",
+                    get_share_phone_keyboard(allow_cancel=True)
+                )
+                return
+
+            chat_id_str = str(c_chat_id)
+            init_user_db(c_chat_id)
+            users_db[chat_id_str]["phone"] = clean_phone
+            users_db[chat_id_str]["phone_verified"] = True
+            save_user_db(c_chat_id)
+            pending_phone_users.discard(c_chat_id)
+
+            pending_state = user_states.pop(c_chat_id, None)
+            pending_action = pending_state.get("action") if isinstance(pending_state, dict) else None
+
+            if pending_action == "verify_phone_for_buy":
+                if not sales_open:
+                    send_msg(
+                        c_chat_id,
+                        f"✅ شماره موبایل واقعی شما ({clean_phone}) با موفقیت تایید و ثبت شد.\n❌ اما متاسفانه در حال حاضر فروش موقتاً بسته شده است.",
+                        get_user_keyboard(c_chat_id)
+                    )
+                elif users_db[chat_id_str].get("premium_until", 0) > time.time():
+                    send_msg(
+                        c_chat_id,
+                        f"✅ شماره موبایل واقعی شما ({clean_phone}) با موفقیت تایید و ثبت شد.\n🌟 اشتراک ویژه شما فعال است.",
+                        get_user_keyboard(c_chat_id)
+                    )
+                else:
+                    send_msg(
+                        c_chat_id,
+                        f"✅ شماره موبایل واقعی شما ({clean_phone}) با موفقیت تایید و ثبت شد.",
+                        get_user_keyboard(c_chat_id)
+                    )
+                    send_invoice(c_chat_id)
+                    txt_price = format_price(bot_config['sub_price_rial'])
+                    send_msg(c_chat_id, f"💳 فاکتور به مبلغ {txt_price} از طریق کیف پول بله صادر شد.")
+            else:
+                if users_db[chat_id_str].get("premium_until", 0) > time.time():
+                    send_msg(SUPER_ADMIN_ID, f"📱 تایید شماره واقعی خریدار:\nآی‌دی: {c_chat_id}\nموبایل واقعی: {clean_phone}")
+                    send_msg(
+                        c_chat_id,
+                        f"✅ شماره موبایل واقعی شما ({clean_phone}) با موفقیت تایید و جایگزین اطلاعات قبلی شد.\n🎉 اکنون می‌توانید از هوش مصنوعی و امکانات اشتراک خود استفاده کنید.",
+                        get_user_keyboard(c_chat_id)
+                    )
+                else:
+                    send_msg(
+                        c_chat_id,
+                        f"✅ شماره موبایل واقعی شما ({clean_phone}) با موفقیت تایید و ثبت شد.",
+                        get_user_keyboard(c_chat_id)
+                    )
+            return
+
         if "successful_payment" in msg:
             chat_id_str = str(c_chat_id)
             init_user_db(c_chat_id)
@@ -1496,24 +1618,28 @@ def process_user_update(update):
                 bot_config["sales_count"] = 0
                 send_msg(SUPER_ADMIN_ID, "⚠️ هشدار: فروش به صورت خودکار پس از ۵ خرید موفق بسته شد. برای باز کردن از پنل مدیریت اقدام کنید.")
             save_config()
-            
-            pending_phone_users.add(c_chat_id)
-            send_msg(c_chat_id, "✅ پرداخت شما با موفقیت تایید شد!\n\n📞 لطفاً جهت تکمیل فرآیند، **شماره تماس** خود را پیام کنید:")
-            return
 
-        if c_chat_id in pending_phone_users:
-            if text and not text.startswith("/"):
-                pending_phone_users.remove(c_chat_id)
-                init_user_db(c_chat_id)
-                users_db[str(c_chat_id)]["phone"] = text
-                save_user_db(c_chat_id)
-                send_msg(SUPER_ADMIN_ID, f"💰 خرید موفق جدید:\nآی‌دی: {c_chat_id}\nموبایل: {text}")
-                send_msg(c_chat_id, "✅ شماره تماس ثبت شد.\n🎉 اشتراک ویژه فعال گردید.", get_user_keyboard(c_chat_id))
-            else: 
-                send_msg(c_chat_id, "لطفاً شماره تماس را پیام کنید.")
+            if is_phone_verified(c_chat_id):
+                verified_phone = users_db[chat_id_str].get("phone", "")
+                send_msg(SUPER_ADMIN_ID, f"💰 خرید موفق جدید:\nآی‌دی: {c_chat_id}\nموبایل تاییدشده: {verified_phone}")
+                send_msg(c_chat_id, "✅ پرداخت شما با موفقیت تایید شد!\n🎉 اشتراک ویژه یک‌ساله شما فعال گردید.", get_user_keyboard(c_chat_id))
+            else:
+                user_states[c_chat_id] = {"action": "verify_phone_for_paid_ai"}
+                send_msg(
+                    c_chat_id,
+                    "✅ پرداخت شما با موفقیت تایید شد!\n\n📱 جهت فعال‌سازی نهایی و استفاده از هوش مصنوعی، لطفاً شماره موبایل واقعی خود را از طریق دکمه زیر به اشتراک بگذارید:",
+                    get_share_phone_keyboard(allow_cancel=False)
+                )
             return
         
         if c_chat_id in user_states:
+            if user_states[c_chat_id]["action"] in ("verify_phone_for_buy", "verify_phone_for_paid_ai"):
+                send_msg(
+                    c_chat_id,
+                    "⚠️ وارد کردن دستی شماره موبایل مجاز نیست.\nلطفاً حتماً روی دکمه «📱 اشتراک‌گذاری شماره موبایل واقعی» در پایین صفحه بزنید تا شماره واقعی اکانت بله شما ثبت شود.",
+                    get_share_phone_keyboard(allow_cancel=True)
+                )
+                return
             if user_states[c_chat_id]["action"] == "contact_admin":
                 if text.strip() in ["لغو", "لغو ارتباط"]:
                     del user_states[c_chat_id]
@@ -1677,6 +1803,15 @@ def process_user_update(update):
         has_access, err_msg = check_access(c_chat_id)
         if not has_access:
             send_msg(c_chat_id, err_msg, get_user_keyboard(c_chat_id))
+            return
+
+        if needs_paid_phone_verification(c_chat_id):
+            user_states[c_chat_id] = {"action": "verify_phone_for_paid_ai"}
+            send_msg(
+                c_chat_id,
+                "📱 برای استفاده از هوش مصنوعی در پلن پولی، لازم است یک‌بار شماره موبایل واقعی خود (شماره‌ای که با آن در پیام‌رسان بله عضو هستید) را از طریق دکمه زیر به اشتراک بگذارید.\n\n⚠️ وارد کردن دستی شماره پذیرفته نمی‌شود و پس از تایید، شماره واقعی جایگزین اطلاعات قبلی شما خواهد شد.",
+                get_share_phone_keyboard(allow_cancel=True)
+            )
             return
         
         if not handle_fair_usage(c_chat_id): 
