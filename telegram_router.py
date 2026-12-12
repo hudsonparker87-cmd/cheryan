@@ -15,6 +15,9 @@ import atexit
 import threading
 import shutil
 import html
+import socket
+import ipaddress
+import urllib3.util.connection as _urllib3_cn
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -43,18 +46,97 @@ DATABASE_URL = os.environ.get("ROUTER_DATABASE_URL", "").strip()
 
 DIRECT_PROXY = {"http": None, "https": None}
 
+def mask_sensitive_tokens(text):
+    """سانسور خودکار توکن‌ها و کلیدهای محرمانه در پیام‌های خطا و لاگ"""
+    s = str(text) if text is not None else ""
+    for secret, label in (
+        (RUBIKA_TOKEN, "[RUBIKA_TOKEN]"),
+        (BALE_TOKEN, "[BALE_TOKEN]"),
+        (EITAA_TOKEN, "[EITAA_TOKEN]"),
+        (CONTROL_BOT_TOKEN, "[BOT_TOKEN]"),
+        (GEMINI_API_KEY, "[GEMINI_KEY]"),
+    ):
+        if secret and len(secret) >= 6:
+            s = s.replace(secret, label)
+    return s
+
+# ==========================================
+# سیستم DNS جایگزین (DoH) با کش در رم برای جلوگیری از خطای NameResolutionError روی دامنه‌های ایرانی
+# ==========================================
+_DOH_DNS_CACHE = {}
+_DOH_DNS_LOCK = threading.Lock()
+_DOH_DNS_TTL = 600  # ۱۰ دقیقه کش آی‌پی در رم
+_DOH_BYPASS_HOSTS = {"1.1.1.1", "8.8.8.8", "dns.google", "cloudflare-dns.com", "localhost"}
+_ORIG_URLLIB3_CREATE_CONNECTION = _urllib3_cn.create_connection
+
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(str(host))
+        return True
+    except ValueError:
+        return False
+
+def _resolve_host_via_doh(hostname):
+    """تبدیل نام دامنه به IPv4 از طریق DoH کلودفلر و گوگل (مستقیم با آی‌پی بدون نیاز به DNS سیستم)"""
+    host = str(hostname or "").strip().lower()
+    if not host or host in _DOH_BYPASS_HOSTS or _is_ip_literal(host):
+        return None
+    now = time.time()
+    with _DOH_DNS_LOCK:
+        cached = _DOH_DNS_CACHE.get(host)
+        if cached and (now - cached[1]) < _DOH_DNS_TTL:
+            return cached[0]
+
+    doh_endpoints = (
+        (f"https://1.1.1.1/dns-query?name={host}&type=A", {"Accept": "application/dns-json"}),
+        (f"https://8.8.8.8/resolve?name={host}&type=A", {"Accept": "application/json"}),
+    )
+    for url, hdrs in doh_endpoints:
+        try:
+            r = requests.get(url, headers=hdrs, proxies=DIRECT_PROXY, timeout=5)
+            if r.status_code == 200:
+                data = r.json()
+                for ans in (data.get("Answer") or []):
+                    if ans.get("type") == 1 and ans.get("data") and _is_ip_literal(ans.get("data")):
+                        ip = str(ans["data"]).strip()
+                        with _DOH_DNS_LOCK:
+                            _DOH_DNS_CACHE[host] = (ip, time.time())
+                        print(f"🌐 [DoH] دامنه {host} به {ip} تبدیل و در رم کش شد.", flush=True)
+                        return ip
+        except Exception:
+            continue
+    return None
+
+def _doh_aware_create_connection(address, *args, **kwargs):
+    """اتصال با fallback خودکار به DoH در صورت خطای DNS سیستم (با حفظ کامل SNI و SSL)"""
+    host, port = address
+    try:
+        return _ORIG_URLLIB3_CREATE_CONNECTION((host, port), *args, **kwargs)
+    except socket.gaierror:
+        resolved_ip = _resolve_host_via_doh(host)
+        if not resolved_ip:
+            raise
+        try:
+            return _ORIG_URLLIB3_CREATE_CONNECTION((resolved_ip, port), *args, **kwargs)
+        except OSError:
+            with _DOH_DNS_LOCK:
+                _DOH_DNS_CACHE.pop(str(host).strip().lower(), None)
+            raise
+
+_urllib3_cn.create_connection = _doh_aware_create_connection
+
 def _rubika_post(url, **kwargs):
-    """ارسال مستقیم درخواست به روبیکا (بدون پروکسی)"""
+    """ارسال مستقیم درخواست به روبیکا (بدون پروکسی، با پشتیبانی خودکار DoH)"""
     kwargs.pop("proxies", None)
     return requests.post(url, proxies=DIRECT_PROXY, **kwargs)
 
 def _bale_eitaa_post(url, **kwargs):
-    """ارسال مستقیم درخواست به بله و ایتا (بدون پروکسی)"""
+    """ارسال مستقیم درخواست به بله و ایتا (بدون پروکسی، با پشتیبانی خودکار DoH)"""
     kwargs.pop("proxies", None)
     return requests.post(url, proxies=DIRECT_PROXY, **kwargs)
 
 def _bale_eitaa_get(url, **kwargs):
-    """دریافت مستقیم آپدیت‌های بله (بدون پروکسی)"""
+    """دریافت مستقیم آپدیت‌های بله (بدون پروکسی، با پشتیبانی خودکار DoH)"""
     kwargs.pop("proxies", None)
     return requests.get(url, proxies=DIRECT_PROXY, **kwargs)
 
@@ -738,12 +820,28 @@ async def process_with_ai(text, custom_prompt, smart_filter, media_paths=None, a
         print(f"❌ خطای سراسری در تابع هوش مصنوعی: {e}", flush=True)
         return "__API_ERROR__"
 
+_ADMIN_ALERT_COOLDOWN = {}
+_ADMIN_ALERT_COOLDOWN_SEC = 1800  # ۳۰ دقیقه فاصله بین اخطارهای تکراری برای یک پست و مقصد یکسان
+
 async def notify_admin(post_link, platform, reason):
     try:
-        msg = f"⚠️ **خطا در انتقال پست**\n\nلینک پست اصلی: {post_link or 'نامشخص'}\nمقصد: {platform}\nعلت:\n`{reason}`"
+        safe_reason = mask_sensitive_tokens(reason)
+        now = time.time()
+        alert_key = (str(post_link or ""), str(platform or ""))
+        if alert_key[0]:
+            last_sent = _ADMIN_ALERT_COOLDOWN.get(alert_key, 0)
+            if (now - last_sent) < _ADMIN_ALERT_COOLDOWN_SEC:
+                print(f"🔕 اخطار تکراری برای {platform} ({post_link}) به دلیل بازه سکوت ۳۰ دقیقه‌ای ارسال نشد: {safe_reason}", flush=True)
+                return
+            _ADMIN_ALERT_COOLDOWN[alert_key] = now
+            if len(_ADMIN_ALERT_COOLDOWN) > 500:
+                cutoff = now - _ADMIN_ALERT_COOLDOWN_SEC
+                for k in [k for k, ts in _ADMIN_ALERT_COOLDOWN.items() if ts < cutoff]:
+                    _ADMIN_ALERT_COOLDOWN.pop(k, None)
+        msg = f"⚠️ **خطا در انتقال پست**\n\nلینک پست اصلی: {post_link or 'نامشخص'}\nمقصد: {platform}\nعلت:\n`{safe_reason}`"
         await notify_admin_all_platforms(msg)
     except Exception as e:
-        print(f"⚠️ خطا در ارسال اخطار به ادمین: {e}", flush=True)
+        print(f"⚠️ خطا در ارسال اخطار به ادمین: {mask_sensitive_tokens(e)}", flush=True)
 
 def format_channel_id(c_id):
     c_id = c_id.strip()
@@ -1272,6 +1370,7 @@ def clean_eitaa_channel(c_id):
 
 async def notify_admin_all_platforms(text):
     """ارسال اخطار فوری به ادمین در تلگرام و بله و چاپ در کنسول"""
+    text = mask_sensitive_tokens(text)
     print(f"\n📢 اخطار سیستم:\n{text}\n", flush=True)
     
     # ۱. تلگرام
@@ -1624,7 +1723,7 @@ def process_rubika_media(caption, channel_id, file_path, file_name, media_type='
                             timeout=calc_upload_timeout(file_bytes_size)
                         )
                 except Exception as upload_err:
-                    last_err = f"خطای شبکه در آپلود: {upload_err}"
+                    last_err = mask_sensitive_tokens(f"خطای شبکه در آپلود: {upload_err}")
                     print(f" ❌ خطا: {last_err}", flush=True)
                     time.sleep(3); continue
                     
@@ -1680,7 +1779,7 @@ def process_rubika_media(caption, channel_id, file_path, file_name, media_type='
                         last_err = f"ارسال نهایی به چت ناموفق بود: {res_send}"
                         print(f" ❌ خطا: {last_err}", flush=True)
             except Exception as e:
-                last_err = f"استثنا در پروسه روبیکا: {e}"
+                last_err = mask_sensitive_tokens(f"استثنا در پروسه روبیکا: {e}")
                 print(f" ❌ خطا: {last_err}", flush=True)
             time.sleep(3)
             
@@ -1755,7 +1854,7 @@ user_app = TelegramClient(
 user_app.parse_mode = 'md'
 # کلاینت ربات مدیریت
 bot_app = TelegramClient("admin_bot", TELEGRAM_API_ID, TELEGRAM_API_HASH)
-bot_app.session.set_dc(4, "149.154.167.91", 443)  # پین به دیتاسنتر ۴ تلگرام (همان دیتاسنتر نشست کاربر)
+bot_app.session.set_dc(4, "149.154.167.91", 443)
 bot_app.parse_mode = 'md'
 
 admin_states = {}
@@ -3220,6 +3319,10 @@ async def process_single_or_group(messages, chat_username, chat_id, active_route
                                         else:
                                             await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
                                             route_all_succeeded = False
+                                            err_lower = str(rubika_res).lower()
+                                            if any(k in err_lower for k in ("nameresolutionerror", "temporary failure in name resolution", "max retries exceeded", "connection", "timed out", "خطای شبکه", "استثنا در پروسه روبیکا")):
+                                                print(f"⛔ توقف ادامه ارسال آلبوم به روبیکا ({r_channel}) به دلیل خطای شبکه/DNS در فایل {idx+1}/{total_files}.", flush=True)
+                                                break
                                         await asyncio.sleep(2)
                                 elif caption_text:
                                     rubika_success, rubika_res = await asyncio.to_thread(send_text_to_rubika, translated_caption, r_channel)
@@ -3781,6 +3884,9 @@ async def rubika_admin_poller():
     print("🚀 زیرساخت کنترل پنل روبیکا آماده شد.", flush=True)
     while True:
         await asyncio.sleep(3600)
+# =======================================================================
+
+
 async def main():
     print("🚀 در حال راه‌اندازی...", flush=True)
     try: requests.get(f"https://api.telegram.org/bot{CONTROL_BOT_TOKEN}/deleteWebhook?drop_pending_updates=True", timeout=60)
