@@ -1541,35 +1541,7 @@ async def run_delayed_sender(q_key, delay_seconds=600):
         delayed_platforms = item.get("platforms", [])
         
         try:
-            # ۱. ارسال به روبیکا در صورت وجود در صف تاخیر
-            if "rubika" in delayed_platforms:
-                r_rubika = item.get("r_rubika", "")
-                r_files = item.get("rubika_files", [])
-                rubika_dests = [format_channel_id(x) for x in r_rubika.split(',') if x.strip()]
-                for r_channel in rubika_dests:
-                    if r_files:
-                        total_files = len(r_files)
-                        for idx, file_obj in enumerate(r_files):
-                            is_last = (idx == total_files - 1)
-                            cap = caption if is_last else ""
-                            rubika_success, rubika_res = await asyncio.to_thread(process_rubika_media, cap, r_channel, file_obj['path'], file_obj['name'], file_obj['type'])
-                            if rubika_success:
-                                if rubika_res and is_last:
-                                    for m in messages:
-                                        save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'media', get_telegram_media_id(m) if hasattr(m, 'id') else "")
-                            else:
-                                await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
-                            await asyncio.sleep(2)
-                    elif caption:
-                        rubika_success, rubika_res = await asyncio.to_thread(send_text_to_rubika, caption, r_channel)
-                        if rubika_success and rubika_res:
-                            for m in messages:
-                                save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'text', "")
-                        elif not rubika_success:
-                            await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
-                        await asyncio.sleep(2)
-
-            # ۲. ارسال به بله در صورت وجود در صف تاخیر
+            # ۱. ارسال به بله در صورت وجود در صف تاخیر
             if "bale" in delayed_platforms:
                 r_bale = item.get("r_bale", "")
                 b_files = item.get("bale_files", [])
@@ -1598,7 +1570,7 @@ async def run_delayed_sender(q_key, delay_seconds=600):
                         await notify_admin(msg_link, f"بله ({b_channel})", f"خطا:\n{bale_res}")
                     await asyncio.sleep(3)
 
-            # ۳. ارسال به ایتا در صورت وجود در صف تاخیر (همراه با مدیریت محدودیت ۱۰۲۴ کاراکتر کپشن)
+            # ۲. ارسال به ایتا در صورت وجود در صف تاخیر (همراه با مدیریت محدودیت ۱۰۲۴ کاراکتر کپشن)
             if "eitaa" in delayed_platforms:
                 r_eitaa = item.get("r_eitaa", "")
                 e_files = item.get("eitaa_files", [])
@@ -1641,6 +1613,34 @@ async def run_delayed_sender(q_key, delay_seconds=600):
                         elif not success:
                             await notify_admin_all_platforms(f"⚠️ **خطا در ارسال با تاخیر به ایتا**\n\nکانال مبدا: {chat_username}\nمقصد ایتا: {e_channel}\nعلت: {res}\nلینک: {msg_link}")
                     await asyncio.sleep(2)
+
+            # ۳. ارسال به روبیکا در صورت وجود در صف تاخیر
+            if "rubika" in delayed_platforms:
+                r_rubika = item.get("r_rubika", "")
+                r_files = item.get("rubika_files", [])
+                rubika_dests = [format_channel_id(x) for x in r_rubika.split(',') if x.strip()]
+                for r_channel in rubika_dests:
+                    if r_files:
+                        total_files = len(r_files)
+                        for idx, file_obj in enumerate(r_files):
+                            is_last = (idx == total_files - 1)
+                            cap = caption if is_last else ""
+                            rubika_success, rubika_res = await asyncio.to_thread(process_rubika_media, cap, r_channel, file_obj['path'], file_obj['name'], file_obj['type'])
+                            if rubika_success:
+                                if rubika_res and is_last:
+                                    for m in messages:
+                                        save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'media', get_telegram_media_id(m) if hasattr(m, 'id') else "")
+                            else:
+                                await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
+                            await asyncio.sleep(2)
+                    elif caption:
+                        rubika_success, rubika_res = await asyncio.to_thread(send_text_to_rubika, caption, r_channel)
+                        if rubika_success and rubika_res:
+                            for m in messages:
+                                save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'text', "")
+                        elif not rubika_success:
+                            await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
+                        await asyncio.sleep(2)
 
         finally:
             if pending_dir and os.path.exists(pending_dir):
@@ -3295,48 +3295,7 @@ async def process_single_or_group(messages, chat_username, chat_id, active_route
                         existing_route_maps = await asyncio.to_thread(get_msg_mappings, r_id, cid_clean, main_msg_id)
                         already_sent_dests = {(str(plat), str(d_cid)) for plat, d_cid, _, _, _ in existing_route_maps}
 
-                    # ۱. بررسی و ارسال به روبیکا
-                    rubika_allowed_files = []
-                    rubika_dests = []
-                    if target_platform in ['all', 'rubika'] and rubika_enabled and r_rubika.strip():
-                        rubika_dests = [format_channel_id(x) for x in r_rubika.split(',') if x.strip()]
-                        if already_sent_dests:
-                            rubika_dests = [c for c in rubika_dests if ('rubika', str(c)) not in already_sent_dests]
-                        rubika_allowed_files = [f for f in rubika_processed_files if f['size_mb'] <= rubika_max_size]
-
-                        if not rubika_delay or bypass_id_check:
-                            for r_channel in rubika_dests:
-                                if rubika_allowed_files:
-                                    total_files = len(rubika_allowed_files)
-                                    for idx, file_obj in enumerate(rubika_allowed_files):
-                                        is_last = (idx == total_files - 1)
-                                        cap = translated_caption if is_last else ""
-                                        rubika_success, rubika_res = await asyncio.to_thread(process_rubika_media, cap, r_channel, file_obj['path'], file_obj['name'], file_obj['type'])
-                                        if rubika_success:
-                                            if rubika_res and is_last:
-                                                for m in messages:
-                                                    save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'media', get_telegram_media_id(m) if hasattr(m, 'id') else "")
-                                        else:
-                                            await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
-                                            route_all_succeeded = False
-                                            err_lower = str(rubika_res).lower()
-                                            if any(k in err_lower for k in ("nameresolutionerror", "temporary failure in name resolution", "max retries exceeded", "connection", "timed out", "خطای شبکه", "استثنا در پروسه روبیکا")):
-                                                print(f"⛔ توقف ادامه ارسال آلبوم به روبیکا ({r_channel}) به دلیل خطای شبکه/DNS در فایل {idx+1}/{total_files}.", flush=True)
-                                                break
-                                        await asyncio.sleep(2)
-                                elif caption_text:
-                                    rubika_success, rubika_res = await asyncio.to_thread(send_text_to_rubika, translated_caption, r_channel)
-                                    if rubika_success and rubika_res:
-                                        for m in messages:
-                                            save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'text', "")
-                                    elif not rubika_success:
-                                        await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
-                                        route_all_succeeded = False
-                                    await asyncio.sleep(2)
-                        elif rubika_dests:
-                            delayed_platforms.append('rubika')
-
-                    # ۲. بررسی و ارسال به بله
+                    # ۱. بررسی و ارسال به بله
                     bale_allowed_files = []
                     bale_dests = []
                     if target_platform in ['all', 'bale'] and bale_enabled and r_bale.strip():
@@ -3373,7 +3332,7 @@ async def process_single_or_group(messages, chat_username, chat_id, active_route
                         elif bale_dests:
                             delayed_platforms.append('bale')
 
-                    # ۳. بررسی و ارسال به ایتا (همراه با مدیریت محدودیت ۱۰۲۴ کاراکتر کپشن)
+                    # ۲. بررسی و ارسال به ایتا (همراه با مدیریت محدودیت ۱۰۲۴ کاراکتر کپشن)
                     eitaa_allowed_files = []
                     eitaa_dests = []
                     if target_platform in ['all', 'eitaa'] and eitaa_enabled and r_eitaa.strip():
@@ -3422,6 +3381,47 @@ async def process_single_or_group(messages, chat_username, chat_id, active_route
                                     await asyncio.sleep(2)
                         elif eitaa_dests:
                             delayed_platforms.append('eitaa')
+
+                    # ۳. بررسی و ارسال به روبیکا
+                    rubika_allowed_files = []
+                    rubika_dests = []
+                    if target_platform in ['all', 'rubika'] and rubika_enabled and r_rubika.strip():
+                        rubika_dests = [format_channel_id(x) for x in r_rubika.split(',') if x.strip()]
+                        if already_sent_dests:
+                            rubika_dests = [c for c in rubika_dests if ('rubika', str(c)) not in already_sent_dests]
+                        rubika_allowed_files = [f for f in rubika_processed_files if f['size_mb'] <= rubika_max_size]
+
+                        if not rubika_delay or bypass_id_check:
+                            for r_channel in rubika_dests:
+                                if rubika_allowed_files:
+                                    total_files = len(rubika_allowed_files)
+                                    for idx, file_obj in enumerate(rubika_allowed_files):
+                                        is_last = (idx == total_files - 1)
+                                        cap = translated_caption if is_last else ""
+                                        rubika_success, rubika_res = await asyncio.to_thread(process_rubika_media, cap, r_channel, file_obj['path'], file_obj['name'], file_obj['type'])
+                                        if rubika_success:
+                                            if rubika_res and is_last:
+                                                for m in messages:
+                                                    save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'media', get_telegram_media_id(m) if hasattr(m, 'id') else "")
+                                        else:
+                                            await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
+                                            route_all_succeeded = False
+                                            err_lower = str(rubika_res).lower()
+                                            if any(k in err_lower for k in ("nameresolutionerror", "temporary failure in name resolution", "max retries exceeded", "connection", "timed out", "خطای شبکه", "استثنا در پروسه روبیکا")):
+                                                print(f"⛔ توقف ادامه ارسال آلبوم به روبیکا ({r_channel}) به دلیل خطای شبکه/DNS در فایل {idx+1}/{total_files}.", flush=True)
+                                                break
+                                        await asyncio.sleep(2)
+                                elif caption_text:
+                                    rubika_success, rubika_res = await asyncio.to_thread(send_text_to_rubika, translated_caption, r_channel)
+                                    if rubika_success and rubika_res:
+                                        for m in messages:
+                                            save_msg_mapping(r_id, cid_clean, getattr(m, 'id', main_msg_id), 'rubika', r_channel, rubika_res, 'text', "")
+                                    elif not rubika_success:
+                                        await notify_admin(msg_link, f"روبیکا ({r_channel})", f"خطا:\n{rubika_res}")
+                                        route_all_succeeded = False
+                                    await asyncio.sleep(2)
+                        elif rubika_dests:
+                            delayed_platforms.append('rubika')
 
                     # ۴. نگهداری و زمان‌بندی پیام در صف تاخیر ۱۰ دقیقه‌ای در صورت وجود مقاصد با تاخیر
                     if delayed_platforms:
