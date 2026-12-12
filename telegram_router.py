@@ -3952,54 +3952,6 @@ async def main():
                 
     print("🏁 ربات آماده دریافت پیام‌های جدید است!\n", flush=True)
 
-    async def _startup_rubika_connectivity_test():
-        def _run_test():
-            print("🧪 [تست اتصال روبیکا] شروع بررسی سرورهای سلف (iranlms.ir) و ربات (botapi.rubika.ir)...", flush=True)
-            # ۱. تست سرور لیست دیتاسنتر سلف روبیکا
-            dc_api_url = None
-            t0 = time.time()
-            try:
-                r_dc = requests.get("https://getdcmess.iranlms.ir/", proxies=DIRECT_PROXY, timeout=10)
-                dt = time.time() - t0
-                print(f"🧪 [تست سلف - getdcmess.iranlms.ir] پاسخ دریافت شد! status={r_dc.status_code} | زمان={dt:.2f}s", flush=True)
-                try:
-                    j = r_dc.json()
-                    d = j.get("data") or {}
-                    def_api = d.get("default_api")
-                    api_map = d.get("API") or {}
-                    if def_api and def_api in api_map:
-                        dc_api_url = api_map[def_api]
-                        print(f"🧪 [تست سلف - DC پیش‌فرض] default_api={def_api} -> {dc_api_url}", flush=True)
-                except Exception as je:
-                    print(f"🧪 [تست سلف - پارس جیسون] {je} | متن: {r_dc.text[:120]}", flush=True)
-            except Exception as e_dc:
-                dt = time.time() - t0
-                print(f"🧪 [تست سلف - getdcmess.iranlms.ir] خطا پس از {dt:.2f}s: {type(e_dc).__name__}: {e_dc}", flush=True)
-
-            # ۲. تست اتصال به سرور API اصلی سلف در صورت دریافت آدرس DC
-            if dc_api_url:
-                t1 = time.time()
-                try:
-                    r_api = requests.post(dc_api_url, json={}, proxies=DIRECT_PROXY, timeout=10)
-                    dt1 = time.time() - t1
-                    print(f"🧪 [تست سلف - API اصلی ({dc_api_url})] پاسخ دریافت شد! status={r_api.status_code} | زمان={dt1:.2f}s", flush=True)
-                except Exception as e_api:
-                    dt1 = time.time() - t1
-                    print(f"🧪 [تست سلف - API اصلی ({dc_api_url})] خطا پس از {dt1:.2f}s: {type(e_api).__name__}: {e_api}", flush=True)
-
-            # ۳. تست مقایسه با سرور ربات رسمی روبیکا
-            t2 = time.time()
-            try:
-                r_bot = requests.get("https://botapi.rubika.ir/", proxies=DIRECT_PROXY, timeout=10)
-                dt2 = time.time() - t2
-                print(f"🧪 [تست ربات رسمی - botapi.rubika.ir] پاسخ دریافت شد! status={r_bot.status_code} | زمان={dt2:.2f}s", flush=True)
-            except Exception as e_bot:
-                dt2 = time.time() - t2
-                print(f"🧪 [تست ربات رسمی - botapi.rubika.ir] خطا پس از {dt2:.2f}s: {type(e_bot).__name__}: {e_bot}", flush=True)
-
-        await asyncio.to_thread(_run_test)
-
-    asyncio.create_task(_startup_rubika_connectivity_test())
     asyncio.create_task(background_poller(user_app))
     asyncio.create_task(bale_admin_poller())
     asyncio.create_task(rubika_admin_poller())
